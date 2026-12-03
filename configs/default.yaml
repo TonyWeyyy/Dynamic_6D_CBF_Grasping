@@ -1,0 +1,329 @@
+# Project 04: Dynamic 6D Pose Tracking + SE(3) EKF + Depth Point-Cloud CBF-QP Grasping
+# Target hardware: Seeed reBot Arm B601-RS + Orbbec Gemini 2 (Eye-in-Hand)
+
+robot:
+  urdf_path: "/home/tony/wey/rebot_developer/reBotArm_control_py/urdf/RS/urdf/ReBot_Arm_RS_custom.urdf"
+  sdk_root: "/home/tony/wey/rebot_developer/reBotArm_control_py"
+  hardware_yaml: "/home/tony/wey/rebot_developer/reBotArm_control_py/config/rebotarm_rs.yaml"
+  ee_frame: "gripper_end"
+  arm_dof: 6
+  control_rate_hz: 100.0
+  # Joint limits (radians) matching ReBot_Arm_RS_custom.urdf
+  q_lower: [-2.8, 0.0, 0.0, -1.57, -1.57, -3.14]
+  q_upper: [2.8, 3.14, 3.14, 1.57, 1.57, 3.14]
+  # Brakeless B601-RS safety velocity limits (rad/s)
+  max_joint_vel_rad_s: 0.50          # Default operating transit cap (pass --max-vel 0.60..0.80 for faster transit)
+  hard_max_joint_vel_rad_s: 1.00     # Absolute ceiling
+  safe_home_vel_rad_s: 0.35          # Smooth cosine-ramp velocity on exit/SIGINT
+  # Phase-aware speed & acceleration profiling (transit uses max_joint_vel_rad_s; precision phases taper down)
+  precision_joint_vel_rad_s: 0.42    # Auto-tapered speed cap for VELOCITY_MATCH / GRASP_CLOSE (PLACE_DESCEND <= 0.48)
+  transit_rate_limit_rad_s2: 3.5     # Responsive joint accel limit during high-speed transit/detour (rad/s^2)
+  precision_rate_limit_rad_s2: 2.5   # Gentle joint accel limit during close-range grasping/placing (rad/s^2)
+  # Safe folded resting pose (brakeless drop-proof park) and observation ready pose
+  park_q: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  ready_q: [0.0, 1.30, 1.42, -1.16, 0.0, 0.0]
+  # Gripper RS motor angles & 3-stage force-tightening params (aligned with rebot_grasp RS config)
+  gripper_open_rad: 4.5              # Wide ~8.1 cm pre-open (dynamically sized to AnyGrasp width up to 4.90 rad)
+  gripper_angle_open_rad: 5.0        # RS full open motor angle (9 cm jaw span)
+  gripper_max_width_m: 0.09          # Physical max opening (m)
+  gripper_close_rad: -0.45           # Fallback position close angle (sim / dry-run)
+  gripper_park_rad: 0.0
+  gripper_close_torque_nm: 1.5       # Stage 1 pure-torque closing force (Nm)
+  gripper_hold_torque_nm: 0.8        # Stage 2/3 tightening & holding force (Nm)
+  gripper_tau_max_nm: 1.5
+  gripper_post_contact_close_rad: 0.20  # Extra tightening past first contact (rad, [0, 0.30])
+  gripper_hard_stop_rad: -0.65       # Empty-grasp bottom-out limit (mechanical stop ~-0.75 rad)
+  gripper_stall_vel_rad_s: 0.20
+  gripper_contact_torque_ratio: 0.35
+  gripper_startup_dist_rad: 0.30
+  gripper_post_contact_arrive_tol_rad: 0.03
+  gripper_post_contact_timeout_s: 0.30
+  gripper_force_close_timeout_s: 2.20
+  gripper_kp_move: 5.0
+  gripper_kd_move: 1.0
+  gripper_kd_close: 0.35             # Snappier damped torque closing (~0.9s full close, zero slam)
+
+camera:
+  driver_root: "/home/tony/wey/rebot_developer/rebot_grasp"
+  serial: "AY6B95F002P"
+  width: 1280
+  height: 720
+  fps: 30
+  intrinsics_path: "/home/tony/wey/rebot_developer/rebot_grasp/config/calibration/orbbec_gemini2/intrinsics.npz"
+  hand_eye_path: "/home/tony/wey/rebot_developer/rebot_grasp/config/calibration/orbbec_gemini2/hand_eye.npz"
+  # Empirical base-frame hand-eye compensation verified on this B601-RS + Gemini 2 (rebot_grasp)
+  # Applied in --mode real: T_cam2base = T_comp @ T_tcp2base @ T_result
+  hand_eye_compensation_m: [-0.02, 0.0, 0.015]
+  depth_min_m: 0.16
+  depth_max_m: 1.50
+  # Convention: T_cam2base = T_comp @ T_tcp2base @ T_result
+
+ekf:
+  # Continuous-time white acceleration process noise std
+  sigma_acc_linear: 0.35             # m/s^2
+  sigma_acc_angular: 1.20            # rad/s^2
+  # Measurement noise std (6D tracker)
+  sigma_meas_pos: 0.008              # m
+  sigma_meas_rot: 0.060              # rad (~3.4 deg)
+  # Initial covariance std
+  init_pos_std: 0.02                 # m
+  init_rot_std: 0.10                 # rad
+  init_vel_std: 0.25                 # m/s
+  init_omega_std: 0.50               # rad/s
+  # Outlier Mahalanobis gating (6-DoF chi2: 99.9% ~ 22.46, generous 36.0 for fast transients)
+  mahalanobis_gate: 36.0
+  max_consecutive_rejects: 6
+  # Mild velocity damping for bounded long-horizon extrapolation
+  linear_vel_decay: 0.30             # 1/s
+  angular_vel_decay: 0.30            # 1/s
+  max_linear_speed_m_s: 0.80
+  max_angular_speed_rad_s: 3.00
+
+tracker:
+  default_type: "aruco"              # aruco | icp | yoloe_icp | foundationpose
+  aruco:
+    dict_name: "DICT_4X4_50"
+    marker_id: 0
+    marker_length_m: 0.10
+    depth_refine_weight: 0.90
+    min_depth_pixels: 25
+  icp:
+    voxel_size_m: 0.005
+    max_correspondence_dist_m: 0.03
+    max_iterations: 35
+    min_fitness: 0.35
+    table_z_margin_m: 0.015
+    cad_mesh_path: null              # Optional .ply/.obj/.stl CAD model
+  yoloe_icp:
+    model_path: "/home/tony/wey/rebot_developer/rebot_grasp/models/yoloe-26l-seg.pt"
+    text_encoder_dir: "/home/tony/wey/rebot_developer/wrc/models"
+    device: "cuda:0"
+    conf_threshold: 0.20
+    iou_threshold: 0.45
+    min_fitness: 0.25
+    voxel_size_m: 0.005
+    max_correspondence_dist_m: 0.035
+    target_classes:
+      - "box"
+      - "green block"
+      - "red block"
+      - "cup"
+      - "bottle"
+  foundationpose:
+    endpoint_url: "http://127.0.0.1:5055"
+    timeout_s: 0.25
+    track_timeout_s: 0.25
+    register_timeout_s: 6.0
+    mesh_name: "target_box"
+    mesh_dir: "assets/meshes"
+    use_yoloe_mask: true
+    fallback_to_icp: true
+
+obstacle_field:
+  stride: 4                          # Pixel subsampling stride for real-time speed
+  voxel_size_m: 0.020                # 2 cm voxel grid downsampling
+  workspace_min_m: [-0.25, -0.55, -0.02]
+  workspace_max_m: [0.65, 0.45, 0.65]
+  table_z_m: 0.00                    # Base frame tabletop height
+  table_filter_margin_m: 0.032       # Filter tabletop & <3.2cm stereo surface ripples (tabletop CBF protects analytically)
+  # Self-robot link masking spheres (frame_name -> tight physical mask radius in m;
+  # MUST remain <= collision sphere radius so an intruding hand near the arm is never masked out!)
+  self_mask_links:
+    base_link: 0.080
+    link1: 0.060
+    link2: 0.055
+    link3: 0.036
+    link4: 0.034
+    link5: 0.032
+    link6: 0.032
+    gripper_end: 0.034
+  self_mask_segment_samples: 4
+  target_mask_radius_m: 0.120        # Flat-top cylinder masking 10 cm ArUco board + border corners (keeps hands >3.5 cm above visible)
+  top_k_per_control_point: 5         # Top-K closest obstacle points per arm control sphere
+  max_consider_dist_m: 0.35          # Ignore obstacles farther than 35 cm from control point
+  obstacle_point_radius_m: 0.015     # Effective inflation radius per voxelized obstacle point
+
+cbf_qp:
+    # Arm collision control points (URDF-verified full physical envelope of B601-RS + 18.4cm gripper rail + open jaws + Gemini 2 camera)
+  control_points:
+    - frame: "link3"
+      radius_m: 0.045
+      offset_local: [0.0, 0.0, 0.0]
+    - frame: "link4"
+      radius_m: 0.042
+      offset_local: [0.0, 0.0, 0.0]
+    - frame: "link4"
+      radius_m: 0.040
+      offset_local: [0.045, 0.0, 0.02]
+    - frame: "link5"
+      radius_m: 0.038
+      offset_local: [0.0, 0.0, 0.0]
+    - frame: "link6"
+      radius_m: 0.038
+      offset_local: [0.0, 0.0, 0.0]
+    # Gripper fingertips center + left/right open jaw blades (pla_left/right.STL, outer span +-8.0cm when open 9cm)
+    - frame: "gripper_end"
+      radius_m: 0.036
+      offset_local: [0.0, 0.0, 0.0]
+    - frame: "gripper_end"
+      radius_m: 0.026
+      offset_local: [-0.028, -0.052, 0.0]
+    - frame: "gripper_end"
+      radius_m: 0.026
+      offset_local: [-0.028, 0.052, 0.0]
+    # 18.4cm wide gripper linear rail bar (pla7_green.STL: X=-10.3..-7.3cm, Y=-9.2..+9.2cm, Z=-3.4..+3.4cm)
+    - frame: "gripper_end"
+      radius_m: 0.035
+      offset_local: [-0.088, 0.0, 0.0]
+    - frame: "gripper_end"
+      radius_m: 0.034
+      offset_local: [-0.088, -0.062, 0.0]
+    - frame: "gripper_end"
+      radius_m: 0.034
+      offset_local: [-0.088, 0.062, 0.0]
+    # Protruding Eye-in-Hand Orbbec Gemini 2 camera module (T_cam2tcp = [-6.4, +1.2, +5.6]cm)
+    - frame: "gripper_end"
+      radius_m: 0.045
+      offset_local: [-0.065, 0.010, 0.055]
+  # CBF gains & safety margins
+  gamma_obstacle: 2.2                # 1/s class-K gain (proactive deflection without far-field jitter)
+  obstacle_safety_margin_m: 0.042    # Dynamic moving-hand air buffer beyond 12-sphere surface (m)
+  static_obstacle_safety_margin_m: 0.016  # Stationary obstacle air buffer beyond exact 12-sphere rail/jaw/camera surface (m)
+  obstacle_vel_gain: 1.00            # Feed-forward multiplier on approaching obstacle velocity
+  gamma_table: 6.0                   # 1/s class-K gain for tabletop barrier
+  table_safety_margin_m: 0.015       # Min z clearance of gripper_end above table_z_m (aligned with AnyGrasp min_base_z_m)
+  gamma_joint_limit: 5.0             # 1/s class-K gain for joint position limits
+  joint_limit_margin_rad: 0.05       # Soft margin from URDF hard stops
+  # QP cost weights
+  dq_weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  slack_weight_obstacle: 12000.0
+  slack_weight_table: 25000.0
+  # Nominal CLIK gains
+  clik_kp_pos: 4.5
+  clik_kp_rot: 3.5
+  clik_damping: 0.04
+  nullspace_gain: 0.35
+
+intercept:
+  min_ekf_updates: 5
+  max_init_pos_std_m: 0.025
+  approach_speed_m_s: 0.16
+  min_lead_time_s: 0.05
+  max_lead_time_s: 0.45
+  # Grasp orientation pitch (gripper +x pitched down toward table)
+  grasp_pitch_rad: 1.05
+  pregrasp_z_offset_m: 0.095         # Hover height above moving target before descent
+  grasp_z_offset_m: 0.010            # Final TCP offset above target center
+  xy_align_tol_m: 0.042              # Enter VELOCITY_MATCH once horizontally aligned
+  grasp_pos_tol_m: 0.018             # Position threshold to trigger GRASP_CLOSE
+  grasp_rot_tol_rad: 0.22            # Orientation threshold to trigger GRASP_CLOSE
+  grasp_vel_tol_m_s: 0.045           # Relative velocity match threshold
+  yield_clearance_m: 0.055           # Pause descent if obstacle closer than this surface clearance
+  grasp_min_clearance_m: 0.030       # Require safe clearance before closing gripper
+  grasp_close_duration_s: 0.35       # Track target velocity while closing jaws
+  retreat_height_m: 0.13             # Lift height after grasp
+  target_lost_timeout_s: 1.2
+  # Reachable workspace guard for moving target (z_min=0.00 allows low tabletop OBB centers
+  # from FoundationPose while grasp TCP Z stays strictly clamped >= min_base_z_m = 0.015 m)
+  target_workspace_min_m: [0.20, -0.25, 0.00]
+  target_workspace_max_m: [0.50, 0.25, 0.28]
+
+# AnyGrasp 6D collision-checked grasp synthesis (ported from rebot_grasp)
+anygrasp:
+  enabled: true
+  rebot_grasp_root: "/home/tony/wey/rebot_developer/rebot_grasp"
+  sdk_root: "/home/tony/wey/rebot_developer/rebot_grasp/sdk/anygrasp_sdk"
+  checkpoint: "log/checkpoint_detection.tar"
+  max_gripper_width_m: 0.09
+  gripper_height_m: 0.03
+  min_depth_m: 0.05
+  max_depth_m: 1.00
+  max_input_points: 100000
+  min_region_points: 200
+  dense_grasp: false
+  collision_detection: true          # Always enforced for real-robot safety
+  score_threshold: 0.0
+  top_k: 20
+  max_ik_candidates: 24
+  feasible_pool_size: 8
+  use_mask_steering: true
+  mask_dilate_px: 10
+  target_radius_cam_m: 0.11          # Spherical region steering around EKF target when mask is absent
+  approach_thresh_deg: 38.0
+  lims: [-0.25, 0.25, -0.25, 0.25, 0.10, 0.80]
+  pregrasp_offset_m: 0.080           # Backoff along tool -X before linear insertion
+  retreat_offset_m: 0.100            # Lift along tool -X after force-controlled grasp
+  insertion_depth_m: 0.020           # Push +2 cm deeper along tool +X into object (rebot_grasp verified)
+  min_base_z_m: 0.015                # Matches cbf_qp.table_safety_margin_m
+  width_margin_m: 0.003
+  max_tilt_deg: 36.0                 # Prefer centered top-down grasps avoiding extreme B601-RS wrist twist
+  tilt_penalty_weight: 0.08
+  travel_penalty_weight: 0.04
+  width_clearance_m: 0.022           # Tight, fast dynamic pre-open margin added to predicted object width
+  max_target_dist_m: 0.16            # Reject background grasps far from EKF-tracked target
+  base_workspace_min_m: [0.14, -0.25, 0.01]
+  base_workspace_max_m: [0.55, 0.25, 0.45]
+  replan_interval_s: 2.0
+  min_plan_dist_m: 0.16              # Camera-to-object metric distance threshold (matches depth_min_m)
+  wait_for_initial_plan_s: 1.5
+
+# Pick-and-Place container localization & placement parameters (scripts/run_pick_and_place.py)
+place:
+  enabled: false
+  container_class: "box"             # Open-vocabulary YOLOE container prompt (box, bowl, tray, plate)
+  height_m: 0.11                     # Base-frame TCP release height above tabletop (m)
+  pre_place_offset_m: 0.08           # Hover clearance above release height before descending (m)
+  retract_to_pre_place: true         # Lift straight back to pre-place after opening jaws
+  use_mask_centroid: true            # Use valid masked depth pixel centroid (reduces oblique shift)
+  container_depth_quantile: 0.50
+  orientation_rpy: [0.0, 0.90, 0.0]  # Comfortable downward release attitude (rad)
+  radial_yaw: true                   # Align release yaw with container azimuth atan2(y, x) so J5 ~= 0
+  min_separation_m: 0.06             # Min XY distance between grasp target and container
+  place_pos_tol_m: 0.025             # Arrival tolerance at pre-place & place (m)
+  place_rot_tol_rad: 0.30            # Orientation arrival tolerance (rad)
+  release_wait_s: 0.45               # Hold open jaws at place pose for clean drop
+  container_mask_radius_m: 0.11      # Mask container walls during PLACE_DESCEND (hands above stay visible)
+  workspace_min_m: [0.18, -0.26, 0.04]
+  workspace_max_m: [0.50, 0.26, 0.35]
+
+# Upper-layer 3D Voxel A* Collision-Free Path Planner (feeds waypoints into 100 Hz CBF-QP)
+path_planner:
+  enabled: true
+  voxel_size_m: 0.025                # 2.5 cm 3D planning grid (~14x23x12 -> 1-5 ms A*)
+  workspace_min_m: [0.18, -0.28, 0.05]  # Matches place.workspace_min_m (x>=0.18 reachable inner bypass)
+  workspace_max_m: [0.52, 0.28, 0.35]   # z<=0.35 keeps arm inside strong non-singular reach
+  min_radial_reach_m: 0.18
+  max_radial_reach_m: 0.54
+  inflation_radius_m: 0.100          # Base XY clearance outside recognized ObstacleBox (covers 18.4cm gripper rail +-9.2cm)
+  z_overtop_clearance_m: 0.095       # Vertical clearance above recognized ObstacleBox top_z when empty (m)
+  holding_extra_inflation_m: 0.015   # Extra XY clearance while holding -> 11.5cm (+1cm box margin = 12.5cm)
+  holding_z_overtop_clearance_m: 0.145  # Minimum over-top Z clearance while holding (scales dynamically with tracked object height)
+  extrude_25d_columns: true          # Ground tabletop obstacles solidly to table_z (prevents depth-shadow slicing)
+  # Explicit 3D tabletop obstacle geometry recognition (height, width, depth, position + back-face completion)
+  obstacle_cluster_eps_m: 0.045      # XY clustering radius to separate distinct tabletop obstacles (m)
+  obstacle_side_margin_m: 0.010      # Lateral geometric pad on recognized obstacle width/depth edges (m)
+  obstacle_top_margin_m: 0.012       # Top-rim height pad so stereo rounding never underestimates obstacle height (m)
+  obstacle_shadow_pad_m: 0.025       # Camera-ray back-face thickness completion for single-view RGB-D front shells (m)
+  obstacle_min_footprint_m: 0.045    # Minimum physical width/depth for narrow poles/bottles (m)
+  # Measured B601-RS end-effector physical dimensions (from ReBot_Arm_RS_custom.urdf STL meshes)
+  gripper_rail_half_width_m: 0.092   # pla7_green.STL rail bar is 18.4cm wide (+-9.2cm)
+  gripper_jaw_open_half_width_m: 0.080  # pla_left/right.STL outer span is 16.0cm (+-8.0cm) at 9cm opening
+  soft_clearance_m: 0.035            # Soft proximity penalty band outside hard inflation (m)
+  soft_penalty_weight: 1.5           # Smooth wider clearance without over-inflating tabletop gaps
+  z_climb_weight: 1.05               # Balanced cost between side bypass and over-top climb
+  lookahead_dist_m: 0.090            # Pure-pursuit subgoal lookahead along smoothed path (m)
+  waypoint_reach_tol_m: 0.045
+  replan_interval_s: 0.35            # Hard-capped <= ~3 Hz replanning (never stutters 100 Hz loop!)
+  goal_shift_replan_m: 0.045         # Replan if moving target shifts > 4.5 cm
+  min_direct_dist_m: 0.060           # Skip detour planning when already within 6 cm of goal
+  direct_check_step_m: 0.015         # Line-of-sight collision checking step (m)
+  static_memory_horizon_s: 25.0      # Persist ray-carved static obstacles across full pick->place cycle out of FOV
+  static_vel_thresh_m_s: 0.08        # Only persist quasi-static obstacles (ignore moving hands)
+  enable_multilink_check: true       # Verify ALL arm links, 18.4cm rail, open jaws, camera & held payload via Pinocchio IK
+  multilink_min_clearance_m: 0.018   # Minimum surface clearance for full arm + gripper envelope (m)
+  multilink_repair_iters: 3          # Up to 3 A* repair passes if forearm/rail/jaw/camera/payload clips an obstacle
+  deadlock_speed_thresh_rad_s: 0.05  # Trigger forced replan when CBF-QP stalls behind an obstacle
+  deadlock_pos_err_m: 0.065
+  deadlock_trigger_s: 0.60
+  max_expansions: 8000               # Hard worst-case expansion budget (< 5 ms)
+

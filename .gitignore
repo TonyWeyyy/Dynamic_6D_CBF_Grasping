@@ -1,0 +1,53 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime logs, recordings & temporary outputs
+Log/
+logs/
+outputs/
+*.log
+*.mp4
+*.avi
+*.bag
+*.mcap
+*.tmp
+*.swp
+
+# External third-party repos & compiled models/weights (install separately)
+third_party/
+anygrasp_sdk/
+*.tar
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.engine
+
+# Licenses, credentials & private keys (NEVER push AnyGrasp license!)
+license/
+**/license/
+*license*.zip
+*license*.tar*
+license_registration*
+*.lic
+*.signature
+*.public_key
+*.key
+*.pem
+.env
+
+# Editor / OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

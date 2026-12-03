@@ -1,0 +1,15 @@
+"""Offline simulation & dynamic CBF-QP ablation benchmark layer."""
+
+from .benchmark import (
+    DynamicGraspSimulator,
+    ScenarioSpec,
+    SimulationMetrics,
+    build_default_scenarios,
+)
+
+__all__ = [
+    "ScenarioSpec",
+    "SimulationMetrics",
+    "DynamicGraspSimulator",
+    "build_default_scenarios",
+]
